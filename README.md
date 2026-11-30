@@ -20,6 +20,7 @@
 
 - 🔒 **Read-only โดยค่าเริ่มต้น** อนุญาตเฉพาะ `SELECT` ปลอดภัยต่อข้อมูล
 - ⚡ **ติดตั้งบรรทัดเดียว** ผ่าน `npx` ไม่ต้อง clone เอง
+- 🏗️ **โหมด create-only** (`allowCreate`) ให้ connection ที่เป็น read-only สร้างตาราง view index procedure ฯลฯ ได้ โดยยังห้ามแก้/ลบข้อมูล
 - 🌐 **รองรับหลาย environment** ตั้ง dev / uat / prod ในเซิร์ฟเวอร์เดียว และกำหนด read-only แยกรายตัวได้
 - 🧰 **5 เครื่องมือพร้อมใช้** ดูรายการ connection ฐานข้อมูล ตาราง โครงสร้างคอลัมน์ และรัน query
 - 🛡️ **จำกัดจำนวนแถว** ป้องกันผลลัพธ์ใหญ่เกินไป (ค่าเริ่มต้น 500 แถว)
@@ -33,7 +34,7 @@
 | `list_databases` | แสดงรายชื่อฐานข้อมูลบนเซิร์ฟเวอร์ |
 | `list_tables` | แสดงตารางและ view (กรองตาม schema ได้) |
 | `describe_table` | แสดงคอลัมน์ ชนิดข้อมูล nullable และ primary key |
-| `query` | รัน T-SQL (อ่านอย่างเดียวหากไม่ปิดโหมด read-only) |
+| `query` | รัน T-SQL (อ่านอย่างเดียวหากไม่ปิดโหมด read-only และรับคำสั่ง `CREATE` เพิ่มเมื่อเปิด `allowCreate`) |
 
 ## 📦 ติดตั้ง
 
@@ -137,7 +138,7 @@ claude mcp add mssql \
 
 - 🔑 ใช้ `${ENV_VAR}` ในค่าใดก็ได้ เพื่อเก็บรหัสผ่านไว้นอกไฟล์ config
 - 🔒 `readonly` ตั้งแยกได้ทีละ connection (ค่าเริ่มต้น `true`) แนะนำให้ prod เป็น read-only เสมอ
-- field ที่ใช้ได้ในแต่ละ connection: `server`, `port`, `instance`, `database`, `user`, `password`, `encrypt`, `trustServerCertificate`, `readonly`, `maxRows`, `requestTimeout`, `description`
+- field ที่ใช้ได้ในแต่ละ connection: `server`, `port`, `instance`, `database`, `user`, `password`, `encrypt`, `trustServerCertificate`, `readonly`, `allowCreate`, `maxRows`, `requestTimeout`, `description`
 - ไฟล์ `mssql-mcp.config.json` อยู่ใน `.gitignore` แล้ว อย่า commit ขึ้น Git
 - ถ้าไม่ตั้ง `MSSQL_CONFIG` จะใช้โหมด connection เดียวจากตัวแปรด้านล่าง (ชื่อ `default`)
 
@@ -154,8 +155,22 @@ claude mcp add mssql \
 | `MSSQL_ENCRYPT` | `true` | เข้ารหัสการเชื่อมต่อ (Azure SQL ต้องเป็น `true`) |
 | `MSSQL_TRUST_SERVER_CERTIFICATE` | `false` | ตั้งเป็น `true` ถ้าใช้ self-signed certificate (เซิร์ฟเวอร์ local/dev) |
 | `MSSQL_READONLY` | `true` | `false` เพื่ออนุญาต INSERT/UPDATE/DELETE |
+| `MSSQL_ALLOW_CREATE` | `false` | `true` เพื่อให้โหมด read-only รันคำสั่ง `CREATE` ได้ (ดูหัวข้อด้านล่าง) |
 | `MSSQL_MAX_ROWS` | `500` | จำนวนแถวสูงสุดที่ส่งกลับ |
 | `MSSQL_REQUEST_TIMEOUT` | `30000` | timeout ของ query (มิลลิวินาที) |
+
+## 🏗️ โหมด Create-only (`allowCreate`)
+
+ตั้ง `"allowCreate": true` (หรือ `MSSQL_ALLOW_CREATE=true`) บน connection ที่ `readonly: true` เพื่อให้ tool `query` รับคำสั่ง `CREATE` ได้ 1 คำสั่งต่อครั้ง นอกเหนือจาก `SELECT`
+
+| อนุญาต | ไม่อนุญาต |
+|---|---|
+| `CREATE TABLE`, `VIEW`, `INDEX` (ทุกแบบ), `PROCEDURE`, `FUNCTION`, `SCHEMA`, `TYPE`, `SYNONYM`, `SEQUENCE`, `STATISTICS` | `CREATE OR ALTER`, `CREATE TRIGGER`, `CREATE LOGIN/USER/ROLE/DATABASE`, หลายคำสั่งในครั้งเดียว, `INSERT/UPDATE/DELETE/DROP/ALTER/EXEC` |
+
+- `ON DELETE CASCADE` / `ON UPDATE ...` ใน foreign key ใช้ได้ตามปกติ
+- body ของ procedure/function/view ถูกเก็บไว้ ไม่ได้ถูกรัน และเรียก `EXEC` ผ่านโหมดนี้ไม่ได้
+- ผู้ใช้ฐานข้อมูลต้องมีสิทธิ์สร้าง object ด้วย เช่น `GRANT CREATE TABLE TO mcp_user; GRANT ALTER ON SCHEMA::dbo TO mcp_user;`
+- connection ที่ `readonly: false` รันได้ทุกคำสั่งอยู่แล้ว ไม่ต้องตั้งค่านี้
 
 ## 🛡️ ความปลอดภัย
 

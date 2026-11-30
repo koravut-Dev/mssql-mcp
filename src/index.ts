@@ -19,6 +19,7 @@ interface ConnectionSettings {
   encrypt?: boolean | string;
   trustServerCertificate?: boolean | string;
   readonly?: boolean | string;
+  allowCreate?: boolean | string;
   maxRows?: number | string;
   requestTimeout?: number | string;
   description?: string;
@@ -28,6 +29,7 @@ interface Resolved {
   name: string;
   description?: string;
   readonly: boolean;
+  allowCreate: boolean;
   maxRows: number;
   config: sql.config;
 }
@@ -50,6 +52,7 @@ function resolve(name: string, raw: ConnectionSettings): Resolved {
     name,
     description: c.description,
     readonly: bool(c.readonly, true),
+    allowCreate: bool(c.allowCreate, false),
     maxRows: Number(c.maxRows ?? 500),
     config: {
       server: c.server ?? "localhost",
@@ -98,6 +101,7 @@ function loadConnections(): { map: Map<string, Resolved>; defaultName: string } 
       encrypt: env.MSSQL_ENCRYPT,
       trustServerCertificate: env.MSSQL_TRUST_SERVER_CERTIFICATE,
       readonly: env.MSSQL_READONLY,
+      allowCreate: env.MSSQL_ALLOW_CREATE,
       maxRows: env.MSSQL_MAX_ROWS,
       requestTimeout: env.MSSQL_REQUEST_TIMEOUT,
     })
@@ -127,23 +131,73 @@ async function getPool(c: Resolved): Promise<sql.ConnectionPool> {
 
 // ---------- Helpers ----------
 
-/** Best-effort guard. For real safety, connect with a read-only DB user. */
-function assertReadOnly(query: string) {
-  const q = query
+/** Strip comments and string literals so keywords inside them don't trigger the guard. */
+function normalize(query: string) {
+  return query
     .replace(/--.*$/gm, "")
     .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/N?'(?:[^']|'')*'/g, "''")
     .trim();
+}
+
+const WRITE_KEYWORDS =
+  /\b(insert|update|delete|drop|alter|create|truncate|merge|exec|execute|grant|revoke|deny|into)\b/i;
+
+/** Best-effort guard. For real safety, connect with a read-only DB user. */
+function assertReadOnly(query: string) {
+  const q = normalize(query);
   if (!/^(select|with)\b/i.test(q)) {
     throw new Error("Read-only mode: only SELECT / WITH queries are allowed.");
   }
   if (/;\s*\S/.test(q)) {
     throw new Error("Read-only mode: multiple statements are not allowed.");
   }
-  if (
-    /\b(insert|update|delete|drop|alter|create|truncate|merge|exec|execute|grant|revoke|into)\b/i.test(q)
-  ) {
+  if (WRITE_KEYWORDS.test(q)) {
     throw new Error("Read-only mode: query contains a forbidden keyword.");
   }
+}
+
+/** Objects whose body is stored, not executed, and must be the only statement in the batch. */
+const MODULE_OBJECTS = /^create\s+(procedure|proc|function|view)\b/i;
+/** Other objects that may be created; the rest of the statement is checked for write keywords. */
+const PLAIN_OBJECTS =
+  /^create\s+(table|schema|type|synonym|sequence|statistics|(unique\s+)?((non)?clustered\s+)?(columnstore\s+)?index)\b/i;
+
+/**
+ * Create-only extension of read-only mode: allows a single CREATE statement for tables, views,
+ * indexes, procedures, functions, schemas, types, synonyms, sequences and statistics.
+ * Blocks CREATE OR ALTER, triggers, logins/users/roles and anything that modifies existing data.
+ */
+function assertCreate(query: string) {
+  const q = normalize(query);
+  if (/^create\s+or\s+alter\b/i.test(q)) {
+    throw new Error("Create mode: CREATE OR ALTER is not allowed (it can overwrite existing objects).");
+  }
+  if (MODULE_OBJECTS.test(q)) {
+    // SQL Server requires CREATE PROCEDURE/FUNCTION/VIEW to be alone in its batch; reject GO just in case.
+    if (/^\s*go\s*$/im.test(q)) throw new Error("Create mode: GO batch separators are not allowed.");
+    return;
+  }
+  if (!PLAIN_OBJECTS.test(q)) {
+    throw new Error(
+      "Create mode: only CREATE TABLE / VIEW / INDEX / PROCEDURE / FUNCTION / SCHEMA / TYPE / SYNONYM / SEQUENCE / STATISTICS is allowed."
+    );
+  }
+  if (/;\s*\S/.test(q)) {
+    throw new Error("Create mode: multiple statements are not allowed.");
+  }
+  // Foreign-key actions (ON DELETE / ON UPDATE CASCADE) are part of the table definition.
+  const rest = q.replace(/^create\b/i, "").replace(/\bon\s+(update|delete)\b/gi, "");
+  if (WRITE_KEYWORDS.test(rest)) {
+    throw new Error("Create mode: statement contains a forbidden keyword.");
+  }
+}
+
+/** Throws unless the query is permitted on this connection. */
+function assertAllowed(c: Resolved, query: string) {
+  if (!c.readonly) return;
+  if (c.allowCreate && /^create\b/i.test(normalize(query))) return assertCreate(query);
+  assertReadOnly(query);
 }
 
 const text = (v: unknown) => ({
@@ -176,6 +230,7 @@ server.tool(
         port: c.config.port,
         database: c.config.database,
         readonly: c.readonly,
+        allowCreate: c.readonly && c.allowCreate,
       }))
     )
 );
@@ -248,12 +303,12 @@ server.tool(
 
 server.tool(
   "query",
-  "Run a T-SQL query on the chosen connection. Connections in read-only mode accept SELECT only; results are capped at that connection's max rows.",
+  "Run a T-SQL query on the chosen connection. Read-only connections accept SELECT only, plus a single CREATE statement (table, view, index, procedure, function, schema, type, synonym, sequence, statistics) when allowCreate is on (see list_connections). Results are capped at that connection's max rows.",
   { sql: z.string().describe("T-SQL statement"), connection: connectionParam },
   async ({ sql: query, connection }) => {
     try {
       const c = getConn(connection);
-      if (c.readonly) assertReadOnly(query);
+      assertAllowed(c, query);
       const r = await (await getPool(c)).request().query(query);
       const rows = r.recordset ?? [];
       return text({

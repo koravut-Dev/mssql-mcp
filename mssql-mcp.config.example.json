@@ -18,7 +18,8 @@
       "user": "uat_reader",
       "password": "${MSSQL_UAT_PASSWORD}",
       "trustServerCertificate": true,
-      "readonly": true
+      "readonly": true,
+      "allowCreate": true
     },
     "prod": {
       "description": "Production (read-only)",
